@@ -169,7 +169,18 @@ function buildModelGenConfig(
       cfg.thinkingConfig = { thinkingLevel: safeLevel };
     }
   } else {
-    // For custom Gemini 2.x models configured via GEMINI_MODEL on Vercel, enforce deterministic greedy decoding
+    // For custom Gemini 2.x models (e.g. GEMINI_MODEL=gemini-2.5-pro on Vercel), bound thinking budget so serverless calls finish well within 60s
+    if (lower.includes('gemini-2.5')) {
+      if (lower.includes('pro')) {
+        cfg.thinkingConfig = {
+          thinkingBudget: options.thinkingLevel === ThinkingLevel.LOW ? 512 : 1024,
+        };
+      } else {
+        cfg.thinkingConfig = {
+          thinkingBudget: options.thinkingLevel === ThinkingLevel.LOW ? 0 : 512,
+        };
+      }
+    }
     cfg.temperature = 0;
     cfg.topP = 1;
     cfg.topK = 1;
@@ -257,7 +268,12 @@ function buildAssistantKnowledgeContext(queryText: string, cropFilter?: string, 
 // Models to try in order of availability and speed
 const ENV_GEMINI_MODEL = (process.env.GEMINI_MODEL || '').trim();
 const CANDIDATE_MODELS = Array.from(
-  new Set([...(ENV_GEMINI_MODEL ? [ENV_GEMINI_MODEL] : []), 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'])
+  new Set([
+    ...(ENV_GEMINI_MODEL ? [ENV_GEMINI_MODEL] : []),
+    'gemini-4-hydrogen',
+    'gemini-3.1-flash-lite',
+    'gemini-2.5-flash',
+  ])
 );
 
 // Helper to detect 403 / billing / permission errors from Google Cloud Gemini API (never treat 429 rate-limits as 403)
@@ -1109,17 +1125,19 @@ Yêu cầu phân tích nhất quán (bắt buộc theo đúng trình tự 4 bư�
           }
 
           for (let attempt = 0; attempt < 2; attempt++) {
-            const phase1Timeout = getTimeoutMs(model.includes('flash-lite') ? 22000 : 32000);
+            const capMs = model.toLowerCase().includes('pro')
+              ? 22000
+              : model.includes('flash-lite')
+              ? 16000
+              : 20000;
+            const phase1Timeout = getTimeoutMs(capMs);
             if (phase1Timeout < 5000) break;
 
             try {
-              const thinkingLevel = model.includes('flash-lite')
-                ? attempt > 0
+              const thinkingLevel =
+                attempt > 0 || model.includes('flash-lite')
                   ? ThinkingLevel.LOW
-                  : ThinkingLevel.MEDIUM
-                : attempt > 0
-                ? ThinkingLevel.MEDIUM
-                : ThinkingLevel.HIGH;
+                  : ThinkingLevel.MEDIUM;
 
               const response = await ai.models.generateContent({
                 model,
@@ -1161,14 +1179,15 @@ Yêu cầu phân tích nhất quán (bắt buộc theo đúng trình tự 4 bư�
                 console.info(`[AgriVision AI] Model ${model} reached quota limit (429); trying fallback model.`);
                 break;
               }
-              const isTransient =
-                errMsg.includes('503') ||
-                errMsg.includes('unavailable') ||
-                errMsg.includes('timeout') ||
-                errMsg.includes('abort');
+              const isTimedOut = errMsg.includes('timeout') || errMsg.includes('abort');
+              const isQuickTransient = errMsg.includes('503') || errMsg.includes('unavailable');
               console.info(`[AgriVision AI] Phase 1 vision model ${model} (attempt ${attempt + 1}) error:`, apiErr?.message || apiErr);
-              if (isTransient && attempt === 0 && getTimeoutMs(10000) > 6000) {
-                await new Promise((r) => setTimeout(r, 600));
+              if (isTimedOut) {
+                // Immediately fall back to next faster model instead of timing out twice on the same slow model
+                break;
+              }
+              if (isQuickTransient && attempt === 0 && getTimeoutMs(10000) > 6000) {
+                await new Promise((r) => setTimeout(r, 500));
                 continue;
               }
               break;
@@ -1203,10 +1222,17 @@ Yêu cầu phân tích nhất quán (bắt buộc theo đúng trình tự 4 bư�
           if (cachedGrounding && Date.now() - cachedGrounding.cachedAt < 12 * 60 * 60 * 1000) {
             searchPayload = cachedGrounding.payload;
             googleSearchAttempted = true;
-          } else if (!googleSearchQuotaExceeded && getTimeoutMs(18000) >= 5000) {
+          } else if (!googleSearchQuotaExceeded && getTimeoutMs(14000) >= 5000) {
             googleSearchAttempted = true;
-            const searchModel = primaryModelUsed || CANDIDATE_MODELS[0];
-            const searchTimeout = getTimeoutMs(15000);
+            const searchModel =
+              primaryModelUsed && !primaryModelUsed.toLowerCase().includes('pro')
+                ? primaryModelUsed
+                : CANDIDATE_MODELS.find(
+                    (m) => !m.toLowerCase().includes('pro') && (modelDailyExhaustedUntil.get(m) || 0) <= Date.now()
+                  ) ||
+                  primaryModelUsed ||
+                  CANDIDATE_MODELS[0];
+            const searchTimeout = getTimeoutMs(12000);
             try {
               const searchPrompt = `BẮT BUỘC gọi công cụ Google Search để rà soát kỹ tài liệu nông nghiệp chính thống tại Việt Nam (Cục Bảo vệ Thực vật, Viện Bảo vệ Thực vật, Trung tâm Khuyến nông Quốc gia, Học viện Nông nghiệp Việt Nam, Đại học Cần Thơ) và Danh mục thuốc BVTV được phép lưu hành tại Việt Nam cho trường hợp:
 - Cây trồng: ${cropNameVi}
@@ -1539,6 +1565,14 @@ Hãy tìm kiếm cả triệu chứng phân biệt lẫn thuốc đặc trị/ho
         return res.status(429).json({
           error:
             'Hệ thống phân tích ảnh đã hết lượt miễn phí tạm thời. Bác vui lòng chờ ít phút rồi thử lại nhé.',
+          details: rawErrMsg,
+        });
+      }
+
+      const isTimedOut = errLower.includes('abort') || errLower.includes('timeout');
+      if (isTimedOut) {
+        return res.status(504).json({
+          error: 'Máy chủ phân tích phản hồi hơi lâu do ảnh lớn hoặc mạng chậm. Bác vui lòng bấm thử lại nhé.',
           details: rawErrMsg,
         });
       }
