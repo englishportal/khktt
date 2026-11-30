@@ -1222,19 +1222,21 @@ Yêu cầu phân tích nhất quán (bắt buộc theo đúng trình tự 4 bư�
           if (cachedGrounding && Date.now() - cachedGrounding.cachedAt < 12 * 60 * 60 * 1000) {
             searchPayload = cachedGrounding.payload;
             googleSearchAttempted = true;
-          } else if (!googleSearchQuotaExceeded && getTimeoutMs(14000) >= 5000) {
+          } else if (!googleSearchQuotaExceeded && getTimeoutMs(18000) >= 4500) {
             googleSearchAttempted = true;
-            const searchModel =
-              primaryModelUsed && !primaryModelUsed.toLowerCase().includes('pro')
-                ? primaryModelUsed
-                : CANDIDATE_MODELS.find(
-                    (m) => !m.toLowerCase().includes('pro') && (modelDailyExhaustedUntil.get(m) || 0) <= Date.now()
-                  ) ||
-                  primaryModelUsed ||
-                  CANDIDATE_MODELS[0];
-            const searchTimeout = getTimeoutMs(12000);
-            try {
-              const searchPrompt = `BẮT BUỘC gọi công cụ Google Search để rà soát kỹ tài liệu nông nghiệp chính thống tại Việt Nam (Cục Bảo vệ Thực vật, Viện Bảo vệ Thực vật, Trung tâm Khuyến nông Quốc gia, Học viện Nông nghiệp Việt Nam, Đại học Cần Thơ) và Danh mục thuốc BVTV được phép lưu hành tại Việt Nam cho trường hợp:
+            const prefersExternalFlash = ENV_GEMINI_MODEL.toLowerCase().includes('gemini-2.');
+            const rawSearchCandidates = [
+              ...(primaryModelUsed && !primaryModelUsed.toLowerCase().includes('pro') ? [primaryModelUsed] : []),
+              ...(prefersExternalFlash
+                ? ['gemini-2.5-flash', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite']
+                : ['gemini-4-hydrogen', 'gemini-2.5-flash', 'gemini-3.1-flash-lite']),
+              ...(primaryModelUsed ? [primaryModelUsed] : []),
+            ];
+            const searchCandidates = Array.from(new Set(rawSearchCandidates)).filter(
+              (m) => (modelDailyExhaustedUntil.get(m) || 0) <= Date.now()
+            );
+
+            const searchPrompt = `BẮT BUỘC gọi công cụ Google Search để rà soát kỹ tài liệu nông nghiệp chính thống tại Việt Nam (Cục Bảo vệ Thực vật, Viện Bảo vệ Thực vật, Trung tâm Khuyến nông Quốc gia, Học viện Nông nghiệp Việt Nam, Đại học Cần Thơ) và Danh mục thuốc BVTV được phép lưu hành tại Việt Nam cho trường hợp:
 - Cây trồng: ${cropNameVi}
 - Bệnh nghi ngờ chính: ${primaryName}${secondaryName ? `\n- Bệnh dễ nhầm cần phân biệt: ${secondaryName}` : ''}
 
@@ -1258,88 +1260,103 @@ Hãy tìm kiếm cả triệu chứng phân biệt lẫn thuốc đặc trị/ho
 }
 \`\`\``;
 
-              const searchResp = await ai.models.generateContent({
-                model: searchModel,
-                contents: searchPrompt,
-                config: buildModelGenConfig(searchModel, {
-                  thinkingLevel: ThinkingLevel.LOW,
-                  tools: [{ googleSearch: {} }],
-                  abortSignal: AbortSignal.timeout(searchTimeout),
-                }),
-              });
+            let searchRespText = '';
+            let workingSearchModel = '';
+            for (const searchModel of searchCandidates) {
+              const searchTimeout = getTimeoutMs(searchModel.toLowerCase().includes('pro') ? 13000 : 10000);
+              if (searchTimeout < 4000) break;
+              try {
+                const searchResp = await ai.models.generateContent({
+                  model: searchModel,
+                  contents: searchPrompt,
+                  config: buildModelGenConfig(searchModel, {
+                    thinkingLevel: ThinkingLevel.LOW,
+                    tools: [{ googleSearch: {} }],
+                    abortSignal: AbortSignal.timeout(searchTimeout),
+                  }),
+                });
+                extractGroundingFromResponse(searchResp);
+                searchRespText = searchResp.text || '';
+                workingSearchModel = searchModel;
+                break;
+              } catch (searchErr: any) {
+                const sErrLower = String(searchErr?.message || searchErr || '').toLowerCase();
+                if (
+                  searchErr?.code === 429 ||
+                  searchErr?.status === 429 ||
+                  sErrLower.includes('429') ||
+                  sErrLower.includes('resource_exhausted') ||
+                  sErrLower.includes('quota')
+                ) {
+                  googleSearchQuotaExceeded = true;
+                  searchQuotaCooldownUntil = Date.now() + 5 * 60 * 1000;
+                  console.info(`[AgriVision AI] Phase 2 grounding quota reached on ${searchModel}.`);
+                  break;
+                }
+                console.info(
+                  `[AgriVision AI] Phase 2 grounding search on ${searchModel} failed; trying next:`,
+                  searchErr?.message || searchErr
+                );
+              }
+            }
 
-              extractGroundingFromResponse(searchResp);
+            // Phase 2B: If fewer than 2 distinct domains were retrieved, run one targeted pesticide/institute Google Search
+            const currentDomains = new Set(collectedSources.map((s) => s.domain.toLowerCase()));
+            const phase2bTimeout = getTimeoutMs(8000);
+            if (workingSearchModel && !googleSearchQuotaExceeded && currentDomains.size < 2 && phase2bTimeout >= 4000) {
+              try {
+                const extraResp = await ai.models.generateContent({
+                  model: workingSearchModel,
+                  contents: `Hãy gọi Google Search tìm "thuốc trừ bệnh ${primaryName} ${cropNameVi} Cục Bảo vệ Thực vật khuyến nông" để bổ sung thêm nguồn chính thống và tên hoạt chất được phép lưu hành tại Việt Nam. Tóm tắt ngắn trong 3-4 câu.`,
+                  config: buildModelGenConfig(workingSearchModel, {
+                    thinkingLevel: ThinkingLevel.LOW,
+                    tools: [{ googleSearch: {} }],
+                    abortSignal: AbortSignal.timeout(phase2bTimeout),
+                  }),
+                });
+                extractGroundingFromResponse(extraResp);
+              } catch {
+                // Supplementary search is best-effort
+              }
+            }
 
-              // Phase 2B: If fewer than 2 distinct domains were retrieved, run one targeted pesticide/institute Google Search
-              const currentDomains = new Set(collectedSources.map((s) => s.domain.toLowerCase()));
-              const phase2bTimeout = getTimeoutMs(9000);
-              if (currentDomains.size < 2 && phase2bTimeout >= 4500) {
+            let parsedSearchJson: any = null;
+            if (searchRespText) {
+              const jsonBlockMatch =
+                searchRespText.match(/```(?:json)?\s*([\s\S]*?)```/i) || searchRespText.match(/(\{[\s\S]*\})/);
+              if (jsonBlockMatch) {
                 try {
-                  const extraResp = await ai.models.generateContent({
-                    model: searchModel,
-                    contents: `Hãy gọi Google Search tìm "thuốc trừ bệnh ${primaryName} ${cropNameVi} Cục Bảo vệ Thực vật khuyến nông" để bổ sung thêm nguồn chính thống và tên hoạt chất được phép lưu hành tại Việt Nam. Tóm tắt ngắn trong 3-4 câu.`,
-                    config: buildModelGenConfig(searchModel, {
-                      thinkingLevel: ThinkingLevel.LOW,
-                      tools: [{ googleSearch: {} }],
-                      abortSignal: AbortSignal.timeout(phase2bTimeout),
-                    }),
-                  });
-                  extractGroundingFromResponse(extraResp);
+                  parsedSearchJson = JSON.parse(jsonBlockMatch[1].trim());
                 } catch {
-                  // Supplementary search is best-effort
+                  parsedSearchJson = null;
                 }
               }
+              if (!parsedSearchJson) {
+                const detectedMeds = extractMedicinesFromText(searchRespText);
+                if (detectedMeds.length > 0) {
+                  parsedSearchJson = {
+                    agreementStatus: collectedSources.length >= 2 ? 'confirmed' : 'partially_consistent',
+                    suggestedActiveIngredients: detectedMeds.slice(0, 3),
+                  };
+                }
+              }
+            }
 
-              let parsedSearchJson: any = null;
-              if (searchResp.text) {
-                const jsonBlockMatch = searchResp.text.match(/```(?:json)?\s*([\s\S]*?)```/i) || searchResp.text.match(/(\{[\s\S]*\})/);
-                if (jsonBlockMatch) {
-                  try {
-                    parsedSearchJson = JSON.parse(jsonBlockMatch[1].trim());
-                  } catch {
-                    parsedSearchJson = null;
-                  }
-                }
-                if (!parsedSearchJson) {
-                  const detectedMeds = extractMedicinesFromText(searchResp.text);
-                  if (detectedMeds.length > 0) {
-                    parsedSearchJson = {
-                      agreementStatus: collectedSources.length >= 2 ? 'confirmed' : 'partially_consistent',
-                      suggestedActiveIngredients: detectedMeds.slice(0, 3),
-                    };
-                  }
-                }
-              }
+            collectedSources.sort((a, b) => a.priority - b.priority);
+            const fetchedSources = collectedSources.slice(0, 6);
+            searchPayload = {
+              sources: fetchedSources,
+              queries: collectedQueries.slice(0, 5),
+              parsed: parsedSearchJson,
+            };
 
-              collectedSources.sort((a, b) => a.priority - b.priority);
-              const fetchedSources = collectedSources.slice(0, 6);
-              searchPayload = {
-                sources: fetchedSources,
-                queries: collectedQueries.slice(0, 5),
-                parsed: parsedSearchJson,
-              };
-
-              if (fetchedSources.length > 0) {
-                if (diseaseGroundingCache.size >= 200) {
-                  const oldest = diseaseGroundingCache.keys().next().value;
-                  if (oldest) diseaseGroundingCache.delete(oldest);
-                }
-                diseaseGroundingCache.set(groundingCacheKey, { payload: searchPayload, cachedAt: Date.now() });
-                persistGroundingCache();
+            if (fetchedSources.length > 0) {
+              if (diseaseGroundingCache.size >= 200) {
+                const oldest = diseaseGroundingCache.keys().next().value;
+                if (oldest) diseaseGroundingCache.delete(oldest);
               }
-            } catch (searchErr: any) {
-              const sErrLower = String(searchErr?.message || searchErr || '').toLowerCase();
-              if (
-                searchErr?.code === 429 ||
-                searchErr?.status === 429 ||
-                sErrLower.includes('429') ||
-                sErrLower.includes('resource_exhausted') ||
-                sErrLower.includes('quota')
-              ) {
-                googleSearchQuotaExceeded = true;
-                searchQuotaCooldownUntil = Date.now() + 5 * 60 * 1000;
-              }
-              console.info(`[AgriVision AI] Phase 2 grounding search skipped/unavailable:`, searchErr?.message || searchErr);
+              diseaseGroundingCache.set(groundingCacheKey, { payload: searchPayload, cachedAt: Date.now() });
+              persistGroundingCache();
             }
           }
 
@@ -1534,7 +1551,14 @@ Hãy tìm kiếm cả triệu chứng phân biệt lẫn thuốc đặc trị/ho
           recordSuccessfulScan(cropType);
         }
 
-        if (finalPrimaryId !== 'unclear_due_to_blur') {
+        const shouldCacheResult =
+          finalPrimaryId !== 'unclear_due_to_blur' &&
+          (cleanResult.googleSearchStatus === 'verified' ||
+            cleanResult.isPlantImage === false ||
+            cleanResult.selectedCropMatches === false ||
+            finalPrimaryId === 'healthy');
+
+        if (shouldCacheResult) {
           if (diagnosisResultCache.size >= 300) {
             const oldestKey = diagnosisResultCache.keys().next().value;
             if (oldestKey) diagnosisResultCache.delete(oldestKey);

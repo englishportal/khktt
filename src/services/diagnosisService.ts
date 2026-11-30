@@ -115,7 +115,15 @@ function getCachedDiagnosis(key: string): DiagnosisResult | null {
 
 function setCachedDiagnosis(key: string, result: DiagnosisResult) {
   try {
-    if (result?.possibleDiagnoses?.[0]?.diseaseId === 'unclear_due_to_blur') return;
+    const primaryId = result?.possibleDiagnoses?.[0]?.diseaseId;
+    if (primaryId === 'unclear_due_to_blur') return;
+    const isSearchExempt =
+      result?.isPlantImage === false ||
+      result?.selectedCropMatches === false ||
+      primaryId === 'healthy';
+    if (!isSearchExempt && result?.googleSearchStatus !== 'verified') {
+      return;
+    }
     const raw = localStorage.getItem(DIAGNOSIS_CACHE_KEY);
     const existing: CachedDiagnosisEntry[] = raw ? JSON.parse(raw) : [];
     const filtered = Array.isArray(existing) ? existing.filter((e) => e.key !== key) : [];

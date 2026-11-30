@@ -713,13 +713,15 @@ export const DiagnosisReportView: React.FC<DiagnosisReportViewProps> = ({
             </div>
           </div>
         ) : (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 flex items-start gap-3">
-            <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-            <div className="space-y-1 text-sm text-amber-950">
-              <p className="font-bold">Chưa truy xuất được bằng chứng trực tuyến ở lượt này</p>
+          <div className="rounded-xl border border-stone-200 bg-stone-50 p-4 flex items-start gap-3">
+            <BookOpen className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+            <div className="space-y-1 text-sm text-stone-700">
+              <p className="font-bold text-stone-900">
+                Đối chiếu theo kho dữ liệu 132 bệnh chuẩn tích hợp sẵn
+              </p>
               <p className="leading-relaxed">
                 {result.googleSearchNotice ||
-                  'Hệ thống chưa lấy được liên kết đối chiếu từ Internet trong lượt phân tích này. Các nhận định hiện chỉ dựa trên ảnh chụp và bộ dữ liệu nội bộ nên chưa được xem là đã xác thực đa nguồn.'}
+                  'Lượt này sử dụng trực tiếp phân tích hình ảnh chuyên sâu và kho dữ liệu bệnh học tích hợp sẵn của hệ thống. Bác có thể bấm nút Tìm thuốc trên Google ở mục hướng dẫn xử lý bên dưới để xem thêm sản phẩm lưu hành.'}
               </p>
             </div>
           </div>
